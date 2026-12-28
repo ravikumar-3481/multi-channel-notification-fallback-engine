@@ -26,7 +26,9 @@ The focus is not on integrating with a real SMS or email vendor. It is on the sy
 - [Error model](#error-model)
 - [Configuration](#configuration)
 - [Observability](#observability)
+- [Terminal UI dashboard](#terminal-ui-dashboard)
 - [Testing](#testing)
+- [CI and auto-merge](#ci-and-auto-merge)
 - [Running with PostgreSQL](#running-with-postgresql)
 - [Design decisions and trade-offs](#design-decisions-and-trade-offs)
 - [Limitations and production roadmap](#limitations-and-production-roadmap)
@@ -46,8 +48,8 @@ The focus is not on integrating with a real SMS or email vendor. It is on the sy
 - **Per-channel circuit breakers**: repeated provider failures open the circuit and fail fast into the next fallback channel; recovery is probed in half-open state.
 - **Safe-by-default API surface**: response DTOs never return rendered content from the plan snapshot (which may hold OTPs), destinations are masked, errors use RFC 9457 Problem Details with stable machine-readable codes.
 - **Audit trail and metrics**: every state transition appends an event; Micrometer counters/timers are exposed through Actuator and Prometheus.
-- **Deterministic simulated providers** and demo recipients make every failure mode reproducible locally.
-- **85 tests** covering state transitions, concurrency/fencing, quiet hours, receipts, circuit breaking, and the HTTP API.
+- **Deterministic simulated providers**, demo recipients, and a zero-dependency **terminal UI dashboard** (`tools/dashboard.mjs`) make every failure mode reproducible locally.
+- **91 tests** covering state transitions, concurrency/fencing, quiet hours (incl. DST spring-forward and fall-back), receipts, circuit breaking (incl. epoch fencing), and the HTTP API.
 
 ---
 
@@ -219,7 +221,7 @@ Template variables are rendered as plain text: `$` and `\` in values are not int
 - **Priority order:** `CRITICAL > HIGH > NORMAL > LOW` (enum ordinal; lower ordinal = higher priority).
 - **No client-driven escalation:** a request may keep or lower the template's default priority, but not raise it. For example, `weekly-digest` (default `LOW`) cannot be requested as `HIGH` or `CRITICAL` just to bypass quiet hours or trigger a more aggressive send. Rejected with `422 PRIORITY_ESCALATION_NOT_ALLOWED`. Downgrading is allowed.
 - **Quiet hours and expiry:** only `CRITICAL` bypasses quiet hours. Non-critical notifications inside the recipient's local quiet window are deferred to the window end (`QUIET_HOURS_DEFERRED`, lease released, no attempt created). If the window ends at or after `expiresAt`, the notification fails immediately with `EXPIRED` instead of being deferred.
-- Quiet windows are timezone-aware (IANA zone per recipient), may cross midnight (e.g. `22:00` → `08:00`), treat start as inclusive and end as exclusive, and compute the end instant with `ZonedDateTime`, so DST transitions are respected. A missing start/end or `start == end` disables quiet hours.
+- Quiet windows are timezone-aware (IANA zone per recipient), may cross midnight (e.g. `22:00` → `08:00`), treat start as inclusive and end as exclusive, and compute the end instant with `ZonedDateTime` (including DST fall-back overlap handling via `withLaterOffsetAtOverlap()`). A missing start/end or `start == end` disables quiet hours.
 - **Consent:** a channel is ineligible when the destination is missing (`NO_DESTINATION`) or the recipient has opted out (`OPTED_OUT`). Missing destination takes precedence. Ineligible steps are recorded as `SKIPPED` attempts + `STEP_SKIPPED` events and skipped without calling the provider.
 - If every remaining step is skipped and no dispatch attempt was ever made, the notification ends as `SUPPRESSED` (`NO_ELIGIBLE_CHANNEL`). If something was already dispatched, it ends as `FAILED` (`ALL_CHANNELS_EXHAUSTED`).
 
@@ -235,7 +237,7 @@ Template variables are rendered as plain text: `$` and `\` in values are not int
 
 ### Three-phase worker, leases, and crash recovery
 
-`NotificationProcessor.processDue()` claims a batch of due notifications and processes each one in three phases:
+`NotificationProcessor.processDue()` fetches up to `batch-size` due candidate IDs and claims each notification immediately before processing it with a fresh timestamp, unique lease token, and full `lease-duration` (so slow calls early in a batch never cause later items' leases to expire before they start). Each claimed notification runs in three phases:
 
 1. **Prepare (short DB transaction).** Lock the notification row, verify lease ownership, and:
    - handle `AWAITING_RECEIPT` timeout/expiry or resume safely if woken early;
@@ -291,7 +293,7 @@ Notes:
 
 `POST /api/v1/notifications/{id}/cancel`:
 
-- `QUEUED` or `AWAITING_RECEIPT` with no live lease → `CANCELLED` with `failureCode=CANCELLED_BY_CLIENT`; no retries or fallback steps run afterwards.
+- `QUEUED` or `AWAITING_RECEIPT` with no live lease → `CANCELLED` with `failureCode=CANCELLED_BY_CLIENT`; no retries or fallback steps run afterwards. Any orphaned `SENDING` attempt on the current step (left behind if a previous worker crashed and its lease expired) is also closed as `FAILED` / `CANCELLED_BY_CLIENT` with an `ATTEMPT_FAILED` audit event.
 - Already `CANCELLED` → returns the notification unchanged (`200`, idempotent).
 - `SUCCEEDED`, `FAILED`, or `SUPPRESSED` → `409 CANNOT_CANCEL`.
 - A live worker lease exists (provider call in flight) → `409 ATTEMPT_IN_FLIGHT`; retry cancellation shortly. Once a notification is `AWAITING_RECEIPT` the lease is released, so it is cancellable.
@@ -305,6 +307,7 @@ Each channel is wrapped by an in-memory `ProviderCircuitBreaker` inside `Channel
 - **Not failures:** `DELIVERED`, `ACCEPTED`, and `PERMANENT_FAILURE` all prove the provider is reachable. They reset the failure count. A rejected push token or bounced email therefore never trips the breaker.
 - **Open:** calls fail fast *without* invoking the sender, returning `PERMANENT_FAILURE` with `PROVIDER_CIRCUIT_OPEN`. The worker treats this like any permanent failure and immediately falls back to the next plan step. It does not count as another provider failure.
 - **Half-open:** after `open-duration` (default 30s), the next call becomes a probe (at most `half-open-max-calls`, default 1, in flight). Other calls fail fast while the probe is running. A successful probe closes the circuit; a failed probe reopens it for another full cooldown.
+- **Epoch fencing:** each state transition (and `reset()`) advances a generation token returned by `acquireToken()`. Callbacks from stale pre-open calls or superseded half-open probes are ignored so they cannot prematurely close or reopen the circuit.
 - `GET /api/v1/providers` exposes the current state per channel (`CLOSED`, `OPEN`, `HALF_OPEN`).
 
 ---
@@ -767,13 +770,40 @@ The meter name `notifications.intake` intentionally avoids `.created`: Micromete
 
 ---
 
+## Terminal UI dashboard
+
+An interactive, zero-dependency terminal UI is included at [`tools/dashboard.mjs`](tools/dashboard.mjs) (requires Node.js 20+ using built-in `fetch` and ANSI box drawing — no `npm install` needed).
+
+Start the engine in one terminal, then launch the dashboard in a second terminal:
+
+```bash
+node tools/dashboard.mjs
+```
+
+Options:
+
+- `--url http://host:port` (or `ENGINE_URL` env var) — target a different engine instance (default `http://localhost:8080`).
+- `--interval 1000` — set auto-refresh interval in milliseconds (default `1500`).
+- `--once` — render a single non-interactive snapshot and exit.
+
+Tabs and actions:
+
+- **`1` Live**: split-pane feed and detail view (fallback pipeline, attempts, masked destinations, error codes, audit timeline) with status filtering (`f`).
+- **`2` Recipients**: contact summary, timezone, quiet hours, and `P`/`S`/`E` eligibility/opt-out indicators; upsert with `c`.
+- **`3` Catalog**: seeded policies and templates.
+- **`4` Metrics**: live Prometheus bar charts parsed from `/actuator/prometheus`.
+- **`d` Demos**: one-key scenarios covering fallback + retry, async OTP receipts, quiet hours, suppression, idempotency replay/conflict (`201` → `200` → `409`), priority escalation rejection (`422`), missing template variables (`422`), and tripping the SMS circuit breaker `OPEN`.
+- **`n`** send wizard · **`e`** replay last send with the same `Idempotency-Key` · **`r`** send `DELIVERED` / `FAILED` receipt · **`x`** cancel selected · **`p`** pause/resume · **`?`** help · **`q`** quit.
+
+---
+
 ## Testing
 
 ```bash
 ./mvnw clean test
 ```
 
-Current suite: **85 tests, 0 failures** (unit + full Spring Boot integration tests). Tests use JUnit 5, AssertJ, and Spring Boot Test; there are no mocked repositories or mocked gateways in the integration tests — they run against the real H2 database, the real worker, and real HTTP via `MockMvc`. A `MutableClock` replaces the system clock so time-dependent behavior is deterministic without sleeping.
+Current suite: **91 tests, 0 failures** (unit + full Spring Boot integration tests). Tests use JUnit 5, AssertJ, and Spring Boot Test; there are no mocked repositories or mocked gateways in the integration tests — they run against the real H2 database, the real worker, and real HTTP via `MockMvc`. A `MutableClock` replaces the system clock so time-dependent behavior is deterministic without sleeping.
 
 | Test class | Tests | Focus |
 |---|---|---|
@@ -783,14 +813,25 @@ Current suite: **85 tests, 0 failures** (unit + full Spring Boot integration tes
 | `QuietHoursIntegrationTest` | 6 | Deferral to quiet-hours end, `CRITICAL` bypass, expiry during quiet hours, scheduled notifications, exact boundary, no quiet hours configured. |
 | `ExpiryAndRetryIntegrationTest` | 6 | Retry that would land after expiry, queued retry expiring before next attempt, expiry while worker is down, exhausted step fallback, rate-limit hint within expiry, cancelling an expired notification. |
 | `CircuitBreakerIntegrationTest` | 2 | Permanent failures do not open the circuit; fifth failure opens SMS circuit, next attempt fails fast to EMAIL, half-open probe after cooldown closes the circuit. |
-| `FencingAndRecoveryIntegrationTest` | 3 | Stale worker fenced with a blocking provider call and concurrent worker, orphaned `SENDING` attempt with retries remaining, exclusive lease claims and transfer at exact expiry. |
+| `FencingAndRecoveryIntegrationTest` | 5 | Stale worker fenced with a blocking provider call and concurrent worker, orphaned `SENDING` attempt with retries remaining, exclusive lease claims and transfer at exact expiry, cancelling orphaned `SENDING` attempt after lease expiry, fresh per-item leases across sequential batch processing. |
 | `ApiIntegrationTest` | 5 | Full HTTP lifecycle, validation problems, secret non-leakage (OTP, raw contacts), list filters/pagination, cancel errors, receipt endpoint idempotency/errors. |
-| `ApiCatalogAndRecipientIntegrationTest` | 4 | Recipient CRUD/validation, catalog endpoints, provider states, Actuator health/Prometheus/metrics, OpenAPI docs. |
-| Unit tests (`TemplateRendererTest`, `QuietHoursCalculatorTest` incl. DST, `IdempotencyHasherTest`, `ProviderCircuitBreakerTest`, `SimulatedSendersTest`, `DestinationMaskerTest`, `PlanStepTest`) | 35 | Pure logic and edge cases. |
+| `ApiCatalogAndRecipientIntegrationTest` | 5 | Recipient CRUD/validation, concurrent recipient upsert convergence, catalog endpoints, provider states, Actuator health/Prometheus/metrics, OpenAPI docs. |
+| Unit tests (`TemplateRendererTest`, `QuietHoursCalculatorTest` incl. DST spring-forward/fall-back, `IdempotencyHasherTest`, `ProviderCircuitBreakerTest` incl. epoch fencing, `SimulatedSendersTest`, `DestinationMaskerTest`, `PlanStepTest`) | 38 | Pure logic and edge cases. |
 
 Test profile (`src/test/resources/application-test.yml`): in-memory H2 in PostgreSQL mode, `notifications.worker.enabled=false` (tests call `processDue()` explicitly for deterministic steps), demo data disabled, mutable clock. `@AutoConfigureObservability` is enabled in the test base so the Prometheus endpoint is available in tests.
 
 > **Verification note:** this environment had no Docker/PostgreSQL available, so runtime verification was performed against H2 in PostgreSQL compatibility mode. The PostgreSQL profile, `compose.yaml`, and `Dockerfile` are included for deployment convenience but were not executed locally.
+
+---
+
+## CI and auto-merge
+
+[`.github/workflows/auto-merge.yml`](.github/workflows/auto-merge.yml) runs on non-draft, same-repository pull requests targeting `main` (`opened`, `synchronize`, `reopened`, `ready_for_review`):
+
+1. **`test` job**: sets up Temurin JDK 21 with Maven caching and runs `./mvnw -B test`.
+2. **`auto-merge` job** (`needs: test`): squash-merges the exact tested commit (`--match-head-commit`). If branch protection blocks immediate merging (e.g., pending required reviews/checks), it falls back to enabling GitHub native auto-merge (`--auto --squash`). It does not pass `--delete-branch`, so long-lived branches such as `dev` are kept intact.
+
+Superseding commits cancel older runs for the same PR via `concurrency`. Fork PRs and drafts are skipped. In GitHub repository settings, allow **Read and write permissions** for Actions (if restricted) and enable **Allow auto-merge** if you rely on the `--auto` fallback with branch protection.
 
 ---
 
@@ -876,6 +917,8 @@ Flyway applies `db/migration/V1__init.sql` on startup.
 ├── pom.xml
 ├── mvnw / mvnw.cmd / .mvn/wrapper/        # Maven Wrapper (Maven 3.9.11)
 ├── Dockerfile / .dockerignore / compose.yaml
+├── .github/workflows/auto-merge.yml       # PR test + squash auto-merge workflow
+├── tools/dashboard.mjs                    # Interactive zero-dependency terminal UI dashboard
 ├── src/main/java/io/github/notificationengine/
 │   ├── NotificationEngineApplication.java
 │   ├── api/            # REST controllers, DTOs, mapper, RFC 9457 error handling
